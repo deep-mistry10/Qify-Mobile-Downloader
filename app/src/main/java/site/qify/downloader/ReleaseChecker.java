@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 
 /** Read-only public release metadata. No QIFY backend or authentication token. */
 final class ReleaseChecker {
-    static final String APP_REPO = "deep-mistry10/QIFY-Downloader";
+    static final String APP_REPO = "deep-mistry10/Qify-Mobile-Downloader";
     static final String APP_RELEASES = "https://api.github.com/repos/" + APP_REPO + "/releases?per_page=100";
     static final String ENGINE_RELEASE = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
     static final String BUNDLED_ENGINE = "2025.11.12";

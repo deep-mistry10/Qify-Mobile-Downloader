@@ -36,7 +36,7 @@ public class ReleaseCheckerTest {
         assertEquals("",ReleaseChecker.selectEngineRelease(release("2027.01.01",false,true,false),"2025.11.12"));
     }
     @Test public void opensOnlyExpectedReleasePage(){
-        assertEquals("https://github.com/deep-mistry10/QIFY-Downloader/releases/tag/android-v1.2.0",
+        assertEquals("https://github.com/deep-mistry10/Qify-Mobile-Downloader/releases/tag/android-v1.2.0",
             ReleaseChecker.appReleasePage("android-v1.2.0"));
     }
     @Test(expected=IllegalArgumentException.class) public void rejectsUnsafeTag(){

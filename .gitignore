@@ -6,3 +6,9 @@ local.properties
 *.jks
 *.keystore
 key.properties
+*.bak
+*.p12
+*.pfx
+keystore.properties
+*.apk
+*.aab
