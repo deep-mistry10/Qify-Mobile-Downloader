@@ -16,7 +16,7 @@ import java.util.regex.*;
 
 /** Owns all downloads; keeps working when the activity is not visible. */
 public final class DownloadService extends Service {
-    static final String ADD="site.qify.downloader.ADD", CANCEL="site.qify.downloader.CANCEL", RETRY="site.qify.downloader.RETRY";
+    static final String ADD="site.qify.downloader.ADD", CANCEL="site.qify.downloader.CANCEL", RETRY="site.qify.downloader.RETRY", PAUSE="site.qify.downloader.PAUSE";
     static final String CHANNEL="downloads";
     private static final int NOTIF=1001;
     private static final Pattern ANSI=Pattern.compile("\\x1B\\[[;\\d]*[ -/]*[@-~]");
@@ -29,6 +29,16 @@ public final class DownloadService extends Service {
     private boolean cleanedOldWork;
     private int lastStart;
     private long lastNotice;
+    private volatile boolean processing;
+    private final Runnable wifiWatch=new Runnable(){
+        @Override public void run(){
+            if(closing)return;
+            String id=currentId;
+            if(id!=null&&!processing&&!NetworkPolicy.canDownload(DownloadService.this))
+                pause(id,"Wi-Fi disconnected. Reconnect and tap Resume.");
+            main.postDelayed(this,500);
+        }
+    };
     private PowerManager.WakeLock wake;
 
     @Override public void onCreate() {
@@ -38,6 +48,7 @@ public final class DownloadService extends Service {
         manager.createNotificationChannel(new NotificationChannel(CHANNEL,"Download progress",NotificationManager.IMPORTANCE_LOW));
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"QIFY:Downloads");
         wake.setReferenceCounted(false);
+        main.post(wifiWatch);
     }
     @Override public IBinder onBind(Intent i) { return null; }
     @Override public int onStartCommand(Intent i,int flags,int startId) {
@@ -55,6 +66,7 @@ public final class DownloadService extends Service {
                 }
             } else if(RETRY.equals(i.getAction()) && store.activeCount()<50) store.retry(i.getStringExtra("id"));
             else if(CANCEL.equals(i.getAction())) cancel(i.getStringExtra("id"));
+            else if(PAUSE.equals(i.getAction())) pause(i.getStringExtra("id"),"Paused by you. Tap Resume to continue.");
         }
         JobStore.Job j=currentId==null?null:store.get(currentId);
         if(j!=null) show(j); else next();
@@ -64,154 +76,164 @@ public final class DownloadService extends Service {
     private void next() {
         if(closing || currentId!=null)return;
         JobStore.Job j=store.next();
+        while(j!=null&&!NetworkPolicy.canDownload(this)){
+            store.set(j.status(JobStore.PAUSED,0,"Wi-Fi only is enabled. Connect to Wi-Fi and tap Resume."),true);
+            j=store.next();
+        }
         if(j==null) {
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf(lastStart);
             return;
         }
-        currentId=j.id();
+        currentId=j.id();processing=false;
+        final JobStore.Job selected=j;
         store.set(j.status(JobStore.RUNNING,0,"Starting download engine"),true);
         show(store.get(j.id()));
         wake.acquire(6L*60*60*1000);
         worker.execute(()->{
-            try { run(j); }
+            try { run(selected); }
             finally { main.post(()->{
                 if(wake.isHeld()) wake.release();
-                currentId=null;
+                currentId=null;processing=false;
                 if(!closing) next();
             }); }
         });
     }
 
     private void cancel(String id) {
-        boolean stop=false;
+        boolean stop=false,discard=false;
         synchronized(store) {
             JobStore.Job j=store.get(id);
             if(j==null)return;
-            if(j.state().equals(JobStore.QUEUED))store.set(j.status(JobStore.CANCELED,0,"Canceled before start"),true);
-            else if(j.state().equals(JobStore.RUNNING)) {
-                store.set(j.status(JobStore.CANCELING,j.progress(),"Stopping engine…"),true);
-                stop=true;
+            if(j.state().equals(JobStore.QUEUED)||j.state().equals(JobStore.PAUSED)){
+                store.set(j.status(JobStore.CANCELED,0,"Canceled"),true);discard=true;
+            }else if(j.state().equals(JobStore.RUNNING)||j.state().equals(JobStore.PAUSING)){
+                store.set(j.status(JobStore.CANCELING,j.progress(),"Stopping engine…"),true);stop=true;
+            }
+        }
+        if(discard)WorkFiles.discard(this,id);
+        if(stop)requestStop(id);
+    }
+    private void pause(String id,String message){
+        boolean stop=false;
+        synchronized(store){
+            JobStore.Job j=store.get(id);
+            if(j==null)return;
+            if(j.state().equals(JobStore.QUEUED))store.set(j.status(JobStore.PAUSED,0,message),true);
+            else if(j.state().equals(JobStore.RUNNING)&&!processing){
+                store.set(j.status(JobStore.PAUSING,j.progress(),message),true);stop=true;
             }
         }
         if(stop)requestStop(id);
+        if(stop)show(store.get(id));
     }
-
-    // A cancellation may arrive before yt-dlp has registered its process.
+    // A stop may arrive before the wrapper registers its child process.
     private void requestStop(String id) {
         JobStore.Job j=store.get(id);
-        if(j==null || !j.state().equals(JobStore.CANCELING) || !id.equals(currentId))return;
-        try { YoutubeDL.getInstance().destroyProcessById(id); } catch(Exception ignored){}
+        if(j==null||!(j.state().equals(JobStore.CANCELING)||j.state().equals(JobStore.PAUSING))||!id.equals(currentId))return;
+        try{YoutubeDL.getInstance().destroyProcessById(id);}catch(Exception ignored){}
         main.postDelayed(()->requestStop(id),250);
     }
-    private boolean canceled(String id) {
+    private boolean stopped(String id) {
         JobStore.Job j=store.get(id);
-        return closing || j==null || j.state().equals(JobStore.CANCELING) || j.state().equals(JobStore.INTERRUPTED);
+        return closing||j==null||j.state().equals(JobStore.CANCELING)||j.state().equals(JobStore.PAUSING)||j.state().equals(JobStore.INTERRUPTED);
     }
-    private void checkCanceled(String id) throws IOException {
-        if(canceled(id))throw new IOException("Download canceled");
+    private void checkStopped(String id)throws IOException{
+        if(stopped(id))throw new IOException("Download stopped");
+        if(!processing&&!NetworkPolicy.canDownload(this)){
+            synchronized(store){
+                JobStore.Job j=store.get(id);
+                if(j!=null&&j.state().equals(JobStore.RUNNING))store.set(j.status(JobStore.PAUSING,j.progress(),"Wi-Fi unavailable. Reconnect and tap Resume."),true);
+            }
+            throw new IOException("Wi-Fi unavailable");
+        }
     }
-
-    private void run(JobStore.Job job) {
+    private void run(JobStore.Job job){
         String id=job.id();
-        File work=new File(new File(getFilesDir(),"work"),id);
-        Uri published=null;
-        try {
-            checkCanceled(id);
-            if(!cleanedOldWork){deleteTree(work.getParentFile());cleanedOldWork=true;}
-            deleteTree(work);
-            if(!work.mkdirs()) throw new IOException("Cannot create temporary download folder");
-            synchronized(EngineMaintenance.LOCK) {
-            if(!initialized) {
-                YoutubeDL.getInstance().init(getApplicationContext());
-                FFmpeg.getInstance().init(getApplicationContext());
-                initialized=true;
-            }
-            checkCanceled(id);
-            YoutubeDLRequest req=new YoutubeDLRequest(job.url());
-            req.addOption("--ignore-config");
-            req.addOption("--no-playlist");
-            req.addOption("--playlist-items","1");
-            req.addOption("--newline");
-            req.addOption("--no-mtime");
-            req.addOption("--windows-filenames");
-            req.addOption("--trim-filenames","150");
-            req.addOption("--socket-timeout","30");
-            req.addOption("--retries","3");
-            req.addOption("-o",new File(work,"%(title)s [%(id)s].%(ext)s").getAbsolutePath());
-            if(job.audio()) {
-                req.addOption("-f","ba/b");
-                req.addOption("-x");
-                req.addOption("--audio-format","mp3");
-                req.addOption("--audio-quality",Rules.audioQuality(job.quality()));
-            } else {
-                req.addOption("-f",Rules.selector(job.quality()));
-                req.addOption("--merge-output-format","mp4");
-                req.addOption("--recode-video","mp4");
-            }
-            YoutubeDL.getInstance().execute(req,id,(progress,eta,line)->{
-                if(!canceled(id)) {
-                    String msg=clean(line);
-                    int p=progress>=0 && progress<=100 ? Math.min(99,Math.round(progress)) : -1;
-                    if(msg.startsWith("[Merger]")||msg.startsWith("[ExtractAudio]")||msg.startsWith("[VideoConvertor]")) {
-                        p=-1; msg="Processing media on device…";
-                    } else if(p>=0 && eta>0) msg=msg+"  ·  ETA "+eta+"s";
-                    store.progress(id,p,msg.isEmpty()?"Downloading…":msg);
-                    long now=SystemClock.elapsedRealtime();
-                    if(now-lastNotice>750) { lastNotice=now; main.post(()->{JobStore.Job x=store.get(id); if(x!=null&&id.equals(currentId)&&!closing)show(x);}); }
+        File work=WorkFiles.dir(this,id);
+        StorageDestination.Saved published=null;
+        try{
+            checkStopped(id);
+            if(!cleanedOldWork){WorkFiles.prune(this,store);cleanedOldWork=true;}
+            if(!work.isDirectory()&&!work.mkdirs())throw new IOException("Cannot create temporary download folder");
+            synchronized(EngineMaintenance.LOCK){
+                checkStopped(id);
+                if(!initialized){
+                    YoutubeDL.getInstance().init(getApplicationContext());FFmpeg.getInstance().init(getApplicationContext());initialized=true;
                 }
-                return Unit.INSTANCE;
-            });
+                // One additional app-level retry only for transient connection errors.
+                for(int attempt=0;;attempt++){
+                    checkStopped(id);processing=false;
+                    try{execute(job,work);break;}
+                    catch(Exception e){
+                        if(stopped(id)||!NetworkPolicy.canDownload(this)||processing||attempt>0
+                            ||!getSharedPreferences("settings",MODE_PRIVATE).getBoolean("autoRetry",true)
+                            ||!DownloadPolicy.transientFailure(String.valueOf(e.getMessage())))throw e;
+                        store.progress(id,-1,"Connection interrupted. Retrying once…");
+                        for(int i=0;i<8;i++){Thread.sleep(250);checkStopped(id);}
+                    }
+                }
             }
-            checkCanceled(id);
+            checkStopped(id);
             File[] files=work.listFiles(f->f.isFile()&&f.length()>0&&f.getName().toLowerCase(Locale.ROOT).endsWith(job.audio()?".mp3":".mp4"));
-            if(files==null||files.length!=1) throw new IOException("Engine did not produce exactly one "+job.format()+" file.");
-            // Transition to Saving atomically versus the Cancel action.
-            synchronized(store) {
-                checkCanceled(id);
-                store.set(job.status(JobStore.SAVING,99,"Saving to shared Downloads…"),true);
+            if(files==null||files.length!=1)throw new IOException("Engine did not produce exactly one "+job.format()+" file.");
+            synchronized(store){
+                checkStopped(id);
+                store.set(job.status(JobStore.SAVING,99,"Saving to selected folder…"),true);
             }
             main.post(()->{if(!closing&&id.equals(currentId))show(store.get(id));});
             File result=files[0];
-            published=publish(result,job.audio());
-            checkCanceled(id);
-            String name=result.getName();
-            try(android.database.Cursor c=getContentResolver().query(published,new String[]{MediaStore.MediaColumns.DISPLAY_NAME},null,null,null)){
-                if(c!=null&&c.moveToFirst())name=c.getString(0);
-            } catch(Exception ignored){}
-            store.set(job.complete(name,published.toString(),result.length()),true);
+            published=StorageDestination.publish(this,result,job.audio());
+            if(closing)throw new IOException("Saving interrupted");
+            synchronized(store){store.set(job.complete(published.name(),published.uri().toString(),result.length(),published.location()),true);}
             published=null;
-        } catch(Exception | LinkageError e) {
-            if(published!=null) try{getContentResolver().delete(published,null,null);}catch(Exception ignored){}
-            JobStore.Job old=store.get(id);
-            if(old!=null) {
-                if(closing)store.set(old.status(JobStore.INTERRUPTED,0,"Download interrupted by Android. Retry to start again."),true);
-                else if(canceled(id))store.set(old.status(JobStore.CANCELED,0,"Download canceled"),true);
-                else store.set(old.status(JobStore.FAILED,0,clean(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage())),true);
+        }catch(Exception|LinkageError e){
+            if(published!=null)StorageDestination.delete(this,published.uri(),!published.location().equals(StorageDestination.DEFAULT));
+            synchronized(store){
+                JobStore.Job old=store.get(id);
+                if(old!=null){
+                    if(old.state().equals(JobStore.CANCELING))store.set(old.status(JobStore.CANCELED,0,"Download canceled"),true);
+                    else if(old.state().equals(JobStore.PAUSING)||(!processing&&!NetworkPolicy.canDownload(this)))
+                        store.set(old.status(JobStore.PAUSED,old.progress(),old.state().equals(JobStore.PAUSING)?old.detail():"Wi-Fi unavailable. Reconnect and tap Resume."),true);
+                    else if(closing)store.set(old.status(JobStore.INTERRUPTED,0,"Download interrupted. Resume or retry to continue where supported."),true);
+                    else store.set(old.status(JobStore.FAILED,0,clean(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage())),true);
+                }
             }
-        } finally { deleteTree(work); }
+        }finally{
+            JobStore.Job last=store.get(id);
+            if(last==null||last.state().equals(JobStore.COMPLETE)||last.state().equals(JobStore.CANCELED))WorkFiles.discard(this,id);
+        }
     }
-
-    private Uri publish(File file,boolean audio)throws IOException {
-        ContentValues v=new ContentValues();
-        v.put(MediaStore.MediaColumns.DISPLAY_NAME,file.getName());
-        v.put(MediaStore.MediaColumns.MIME_TYPE,audio?"audio/mpeg":"video/mp4");
-        v.put(MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS+"/QIFY Downloader");
-        v.put(MediaStore.MediaColumns.IS_PENDING,1);
-        ContentResolver resolver=getContentResolver();
-        Uri uri=resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);
-        if(uri==null)throw new IOException("Cannot create shared download");
-        boolean success=false;
-        try {
-            try(InputStream in=new FileInputStream(file);OutputStream out=resolver.openOutputStream(uri,"w")) {
-                if(out==null)throw new IOException("Cannot open destination");
-                byte[] buffer=new byte[128*1024]; int n;
-                while((n=in.read(buffer))!=-1) { if(closing)throw new IOException("Interrupted"); out.write(buffer,0,n); }
+    private void execute(JobStore.Job job,File work)throws Exception{
+        String id=job.id();
+        YoutubeDLRequest req=new YoutubeDLRequest(job.url());
+        req.addOption("--ignore-config");req.addOption("--no-playlist");req.addOption("--playlist-items","1");
+        req.addOption("--newline");req.addOption("--no-mtime");req.addOption("--windows-filenames");
+        req.addOption("--trim-filenames","150");req.addOption("--socket-timeout","30");
+        req.addOption("--retries","3");req.addOption("--fragment-retries","3");
+        req.addOption("--continue");req.addOption("--part");
+        req.addOption("-o",new File(work,"%(title)s [%(id)s].%(ext)s").getAbsolutePath());
+        if(job.audio()){
+            req.addOption("-f","ba/b");req.addOption("-x");req.addOption("--audio-format","mp3");
+            req.addOption("--audio-quality",Rules.audioQuality(job.quality()));
+        }else{
+            req.addOption("-f",Rules.selector(job.quality()));req.addOption("--merge-output-format","mp4");
+            req.addOption("--recode-video","mp4");
+        }
+        YoutubeDL.getInstance().execute(req,id,(progress,eta,line)->{
+            if(!stopped(id)){
+                String msg=clean(line);
+                int p=progress>=0&&progress<=100?Math.min(99,Math.round(progress)):-1;
+                if(msg.startsWith("[Merger]")||msg.startsWith("[ExtractAudio]")||msg.startsWith("[VideoConvertor]")||msg.startsWith("[Fixup")){
+                    processing=true;p=-1;msg="Processing media on device…";
+                }else if(p>=0)msg=DownloadPolicy.progress(msg,eta);
+                store.progress(id,p,msg.isEmpty()?"Downloading…":msg);
+                long now=SystemClock.elapsedRealtime();
+                if(now-lastNotice>750){lastNotice=now;main.post(()->{JobStore.Job x=store.get(id);if(x!=null&&id.equals(currentId)&&!closing)show(x);});}
             }
-            ContentValues finished=new ContentValues(); finished.put(MediaStore.MediaColumns.IS_PENDING,0);
-            if(resolver.update(uri,finished,null,null)!=1)throw new IOException("Unable to finalize download");
-            success=true; return uri;
-        } finally { if(!success)try{resolver.delete(uri,null,null);}catch(Exception ignored){} }
+            return Unit.INSTANCE;
+        });
+        processing=true;
     }
 
     private Notification notification(String title,String detail,int progress,boolean ongoing,String id) {
@@ -237,10 +259,6 @@ public final class DownloadService extends Service {
         String s=ANSI.matcher(text).replaceAll("").trim();
         return s.length()>1200?s.substring(s.length()-1200):s;
     }
-    private static void deleteTree(File f) {
-        File[] children=f.listFiles(); if(children!=null)for(File child:children)deleteTree(child);
-        if(f.exists())f.delete();
-    }
     @Override public void onTimeout(int startId,int fgsType) {
         // Android 15 limits dataSync foreground services; do not ignore the timeout.
         closing=true;
@@ -251,7 +269,11 @@ public final class DownloadService extends Service {
     private void stopAll() {
         String id=currentId;
         if(id!=null)try{YoutubeDL.getInstance().destroyProcessById(id);}catch(Exception ignored){}
-        for(JobStore.Job j:store.snapshot())if(j.active())store.set(j.status(JobStore.INTERRUPTED,0,"App stopped. Retry to start again."),true);
+        for(JobStore.Job j:store.snapshot())if(j.active()){
+            if(j.state().equals(JobStore.CANCELING))store.set(j.status(JobStore.CANCELED,0,"Canceled"),true);
+            else if(j.state().equals(JobStore.PAUSING))store.set(j.status(JobStore.PAUSED,j.progress(),j.detail()),true);
+            else store.set(j.status(JobStore.INTERRUPTED,0,"App stopped. Resume or retry to continue where supported."),true);
+        }
     }
     @Override public void onDestroy() {
         closing=true;

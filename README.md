@@ -3,21 +3,6 @@ Version 1.0.0 • Application ID: `site.qify.downloader`
 
 A native Android companion to QIFY Downloader for PC, built in Java. yt-dlp, Python and FFmpeg are bundled in the APK from Maven Central (youtubedl-android 0.18.1). Downloads and media processing execute on the Android device. There is **no QIFY server**, account, Firebase, separate Python installation, or WebView.
 
-## Build an APK on Windows / Android Studio
-1. Extract the ZIP completely (do not open it inside the ZIP).
-2. In Android Studio choose **File > Open** and open the extracted **QIFY-Downloader-Android** folder, the one containing `settings.gradle`.
-3. Trust the project and let Gradle sync. The first sync requires internet for Gradle, Android Gradle Plugin and the engine libraries. Allow several minutes; native libraries are large.
-4. Under **Tools > SDK Manager**, ensure Android SDK Platform 35 and Android SDK Build-Tools 35.0.0 are installed. If prompted to install missing packages, accept.
-5. In **Settings > Build, Execution, Deployment > Build Tools > Gradle**, select Android Studio's embedded JDK (17 or 21). Use the included Gradle wrapper (8.11.1); no separate Gradle installation needed.
-6. Choose **Build > Generate App Bundles or APKs > Generate APKs** (older Studio: Build > Build Bundle(s) / APK(s) > Build APK(s)).
-7. Find `app/build/outputs/apk/debug/app-debug.apk`. Transfer it to your phone and install it, or run from Android Studio over USB debugging.
-
-Alternatively open the Android Studio Terminal at the project root:
-```powershell
-.\gradlew.bat :app:assembleDebug
-.\gradlew.bat :app:testDebugUnitTest
-```
-Use Android Studio's Gradle JDK, or set JAVA_HOME to its JBR/JDK first. The debug APK is signed with the standard debug key for personal testing. For public releases use **Build > Generate Signed App Bundle or APK > APK**, create your own keystore, and keep the key safe. No private key is included.
 
 ## Use
 - Paste or share HTTPS media links to QIFY Downloader. Use only content you own or are allowed to download.

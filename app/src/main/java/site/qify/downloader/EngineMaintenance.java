@@ -10,6 +10,16 @@ final class EngineMaintenance {
     private static volatile boolean updating;
     private EngineMaintenance(){}
     static boolean isUpdating(){return updating;}
+    /** The wrapper stores the upstream release tag without initializing Python. */
+    static String installedVersion(Context context) {
+        try {
+            String version=YoutubeDL.getInstance().version(context.getApplicationContext());
+            if(ReleaseChecker.isEngineVersion(version))return version;
+        } catch(RuntimeException|LinkageError ignored) { /* A metadata read must not block app startup. */ }
+        String cached=context.getSharedPreferences("settings",Context.MODE_PRIVATE)
+            .getString("engineVersion",ReleaseChecker.BUNDLED_ENGINE);
+        return ReleaseChecker.isEngineVersion(cached)?cached:ReleaseChecker.BUNDLED_ENGINE;
+    }
     interface Result {void complete(String message);}
     static synchronized boolean update(Context context,Result result) {
         if(updating||JobStore.get(context).activeCount()!=0)return false;

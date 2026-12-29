@@ -8,13 +8,13 @@ import java.util.*;
 /** Synchronized immutable snapshots with local persistent history. */
 final class JobStore {
     static final String QUEUED="Queued", RUNNING="Downloading", CANCELING="Canceling",
-        SAVING="Saving", COMPLETE="Completed", FAILED="Failed", CANCELED="Canceled", INTERRUPTED="Interrupted";
+        PAUSING="Pausing", PAUSED="Paused", SAVING="Saving", COMPLETE="Completed", FAILED="Failed", CANCELED="Canceled", INTERRUPTED="Interrupted";
     record Job(String id, String url, boolean audio, String quality, String state,
                int progress, String detail, String name, String uri, long bytes) {
         Job status(String s, int p, String d) { return new Job(id,url,audio,quality,s,p,d,name,uri,bytes); }
-        Job complete(String n, String u, long b) { return new Job(id,url,audio,quality,COMPLETE,100,"Saved to Downloads/QIFY Downloader",n,u,b); }
-        boolean active() { return state.equals(QUEUED)||state.equals(RUNNING)||state.equals(CANCELING)||state.equals(SAVING); }
-        boolean retryable() { return state.equals(FAILED)||state.equals(CANCELED)||state.equals(INTERRUPTED); }
+        Job complete(String n, String u, long b, String location) { return new Job(id,url,audio,quality,COMPLETE,100,"Saved to "+location,n,u,b); }
+        boolean active() { return state.equals(QUEUED)||state.equals(RUNNING)||state.equals(CANCELING)||state.equals(PAUSING)||state.equals(SAVING); }
+        boolean retryable() { return state.equals(FAILED)||state.equals(CANCELED)||state.equals(INTERRUPTED)||state.equals(PAUSED); }
         String format() { return audio?"MP3":"MP4"; }
         JSONObject json() throws JSONException {
             return new JSONObject().put("id",id).put("url",url).put("audio",audio).put("quality",quality)
@@ -28,15 +28,17 @@ final class JobStore {
     private static JobStore instance;
     static synchronized JobStore get(Context c) { if(instance==null) instance=new JobStore(c.getApplicationContext()); return instance; }
     private final SharedPreferences preferences;
+    private final Context context;
     private final LinkedHashMap<String,Job> jobs = new LinkedHashMap<>();
     private long revision = 0;
     private JobStore(Context c) {
+        context=c;
         preferences=c.getSharedPreferences("download_history", Context.MODE_PRIVATE);
         try {
             JSONArray a=new JSONArray(preferences.getString("jobs","[]"));
             for(int i=0;i<a.length();i++) {
                 Job j=Job.read(a.getJSONObject(i));
-                if(j.active()) j=j.status(INTERRUPTED,0,"App was stopped. Retry to start again.");
+                if(j.active()) j=j.status(INTERRUPTED,0,"App stopped. Resume or retry to continue where supported.");
                 jobs.put(j.id(),j);
             }
             save();
@@ -65,10 +67,10 @@ final class JobStore {
     }
     synchronized void remove(String id) {
         Job j=get(id);
-        if(j!=null&&!j.active()) { jobs.remove(id); changed(true); }
+        if(j!=null&&!j.active()) { jobs.remove(id); WorkFiles.discard(context,id); changed(true); }
     }
     synchronized void clearHistory() {
-        jobs.values().removeIf(j->!j.active()); changed(true);
+        for(Job j:new ArrayList<>(jobs.values()))if(!j.active()){jobs.remove(j.id());WorkFiles.discard(context,j.id());} changed(true);
     }
     private void changed(boolean persist) { revision++; if(persist)save(); }
     private void save() {

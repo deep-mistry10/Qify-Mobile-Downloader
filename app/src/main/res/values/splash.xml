@@ -1,0 +1,4 @@
+<resources>
+    <color name="splash_background">#F5F7FA</color>
+    <bool name="splash_light_bars">true</bool>
+</resources>

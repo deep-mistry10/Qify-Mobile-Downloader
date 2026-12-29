@@ -4,6 +4,7 @@ The source project uses the following build-time dependencies. They retain their
 - yt-dlp (bundled 2025.11.12 and optional upstream stable update): https://github.com/yt-dlp/yt-dlp
 - FFmpeg and its bundled codecs/dependencies: https://ffmpeg.org/ and https://github.com/yausername/youtubedl-android/blob/master/BUILD_FFMPEG.md
 - CPython: https://github.com/python/cpython
+- AndroidX Core SplashScreen 1.0.1 (Apache-2.0): https://developer.android.com/jetpack/androidx/releases/core
 - Android Gradle plugin, AndroidX, Kotlin runtime and transitive dependencies: see their Maven metadata and respective licenses.
 - Official Gradle wrapper 8.11.1: https://github.com/gradle/gradle (Apache-2.0).
 
